@@ -4,7 +4,7 @@
 
 Home Assistant custom integration that captures a still of what an LG webOS TV is showing. Written for a **32LM6300PCB on webOS 4.10**. The same screenshot call works on other webOS 4 sets.
 
-The TV has no continuous video feed. Each frame is a new JPEG. Open the camera, or set a card's **Camera view** to **Live**, and Home Assistant plays those frames as video at the **Interval**. On webOS 4 the picture comes from `tv/executeOneShot` (`DISPLAY`, 960×540, JPG), which returns an HTTP link to the JPEG and includes the video plane when width and height are set. If that frame is black in the middle, the next calls try `SCREEN_WITH_SOURCE_VIDEO`, `VIDEO`, `SOURCE` and `BLENDED`.
+The panel has no video socket of its own. Each new picture is a JPEG from `tv/executeOneShot` (`DISPLAY`, 960×540, JPG), which returns an HTTP link and includes the video plane when width and height are set. If that frame is black in the middle, the next calls try `SCREEN_WITH_SOURCE_VIDEO`, `VIDEO`, `SOURCE` and `BLENDED`. Live view and **Play stream** turn those pictures into a video the Home Assistant player can play. A new JPEG is taken at the **Interval**, and the player holds it until the next one.
 
 ## What you need
 
@@ -43,15 +43,15 @@ The device has three entities:
 
 - **Screen**, the camera, for example `camera.lg_32lm6300pcb_screen`
 - **Capture**, a switch. Off stops new pictures and does not close the TV connection. On takes a new still on the next refresh.
-- **Interval**, seconds between pictures, from 2 to 300. The default is 10. A live view advances at this rate.
+- **Interval**, seconds between new video frames, from 2 to 300. The default is 10.
 
 Add **Capture** and **Interval** to the dashboard next to the picture card. `uses_media_player_connection` is true while the camera is sharing the LG webOS TV socket.
 
 On webOS 4.10 the capture is **960×540 JPEG**. That size is required: this generation returns an error when width and height are left out. The default method is **Auto**. Auto calls `tv/executeOneShot` first and keeps the first frame whose video area is not flat black. `capture_method` and `capture_service` on the entity show which call produced the current still. A failed capture is logged once as `Screen capture failed` with the reason.
 
-## Use the picture
+## Watch the video
 
-Open the camera entity. The dialog plays the screen as video.
+Open the camera entity. The dialog plays the screen in the video player.
 
 On a dashboard, add a **Picture entity** card, choose the **Screen** camera, and set **Camera view** to **Live**:
 
@@ -62,7 +62,17 @@ camera_view: live
 show_state: false
 ```
 
-**Auto** keeps a still and asks for it again on the dashboard's own timer. **Live** holds one connection open and shows the next JPEG each time **Interval** elapses. While that view is open the camera state is `streaming`. Changing **Interval** applies the next time the view is opened. Two seconds is the fastest the TV is asked.
+**Auto** keeps a still. **Live** starts the video. While it is playing the camera state is `streaming`, and the TV is asked for a new JPEG at **Interval**. Two seconds is the fastest. Closing the player stops those requests after a short idle. Changing **Interval** applies to the next JPEG.
+
+Send the same video to a media player:
+
+```yaml
+action: camera.play_stream
+target:
+  entity_id: camera.lg_32lm6300pcb_screen
+data:
+  media_player: media_player.living_room
+```
 
 Save a still from an automation:
 
@@ -74,7 +84,7 @@ data:
   filename: /media/tv.jpg
 ```
 
-The camera takes a new JPEG every 10 seconds by default (2–300). A request inside that window returns the last JPEG instead of asking the TV again. Live view uses the same window, so it does not capture faster than **Interval**.
+The camera takes a new JPEG every 10 seconds by default (2–300). A request inside that window returns the last JPEG instead of asking the TV again. The video uses that same window.
 
 `last_error` on the entity is empty when the last capture worked. Other values:
 
@@ -96,7 +106,7 @@ The camera takes a new JPEG every 10 seconds by default (2–300). A request ins
 
 ## Limits
 
-- Live view is those JPEGs played in order. webOS has no RTSP or HLS capture API, so this is not a native video stream from the panel.
+- The video is built from screenshots. The picture changes when **Interval** elapses, and the player keeps playing through the hold. webOS has no RTSP feed of the panel.
 - Auto includes the video plane. If the firmware still returns a uniform black frame for a protected app or an HDCP source, `last_error` is `protected`. This integration does not root the TV or strip HDCP; it can only show the picture the capture service returns.
 - After a blank result, the same app is not probed again for 60 seconds.
 

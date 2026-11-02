@@ -1,4 +1,4 @@
-"""Camera that shows the TV's current picture, as a still or as video."""
+"""Camera that plays the TV screen as a video stream."""
 
 from __future__ import annotations
 
@@ -9,12 +9,14 @@ from aiohttp import web
 from homeassistant.components.camera import (
     Camera,
     CameraEntityDescription,
+    CameraEntityFeature,
     async_get_still_stream,
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .entity import LgTvScreenEntity
+from .feed import ScreenFeed
 from .tv import LgTvScreenConfigEntry, LgTvScreenRuntime
 
 SCREEN_CAMERA = CameraEntityDescription(
@@ -34,15 +36,16 @@ async def async_setup_entry(
 
 
 class LgTvScreenCamera(LgTvScreenEntity, Camera):
-    """The TV picture. Live view plays successive JPEGs as MJPEG video.
+    """The TV picture, played by Home Assistant's video player.
 
-    ``CameraEntityFeature.STREAM`` stays off. That flag tells the frontend to
-    open HLS or WebRTC, and this TV has no stream URL. Without the flag,
-    Home Assistant plays ``/api/camera_proxy_stream`` from these stills.
+    The stream URL is a localhost feed of screenshots. The stream component
+    turns that feed into HLS. Snapshots still come from ``async_camera_image``
+    and do not wait for the player.
     """
 
     entity_description = SCREEN_CAMERA
     _attr_content_type = "image/jpeg"
+    _attr_supported_features = CameraEntityFeature.STREAM
 
     def __init__(
         self, runtime: LgTvScreenRuntime, entry: LgTvScreenConfigEntry
@@ -50,7 +53,14 @@ class LgTvScreenCamera(LgTvScreenEntity, Camera):
         """Attach the camera to the TV device."""
         super().__init__(runtime, entry)
         self._attr_unique_id = f"{entry.unique_id}_screen"
-        self._video_viewers = 0
+        self.stream_options = {"use_wallclock_as_timestamps": True}
+        self._feed = ScreenFeed(
+            self._capture_for_stream,
+            lambda: float(self._runtime.frame_interval),
+            self._set_feed_viewers,
+        )
+        self._feed_viewers = 0
+        self._mjpeg_viewers = 0
         self._last_video_frame: bytes | None = None
         self._published: tuple[Any, ...] | None = None
 
@@ -61,7 +71,7 @@ class LgTvScreenCamera(LgTvScreenEntity, Camera):
 
     @property
     def frame_interval(self) -> float:
-        """Seconds between pictures, including each frame of a live view."""
+        """Seconds between new frames of the video."""
         return float(self._runtime.frame_interval)
 
     @property
@@ -85,6 +95,15 @@ class LgTvScreenCamera(LgTvScreenEntity, Camera):
             attributes["last_error"] = self._runtime.last_error
         return attributes
 
+    async def stream_source(self) -> str:
+        """Return the localhost feed the video player opens."""
+        return await self._feed.url()
+
+    async def async_will_remove_from_hass(self) -> None:
+        """Close the local feed when the camera is removed."""
+        await self._feed.async_close()
+        await super().async_will_remove_from_hass()
+
     async def async_camera_image(
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
@@ -101,31 +120,43 @@ class LgTvScreenCamera(LgTvScreenEntity, Camera):
     async def handle_async_mjpeg_stream(
         self, request: web.Request
     ) -> web.StreamResponse:
-        """Play the screen as video: one JPEG per interval, for this viewer."""
-        self._note_viewer(1)
+        """Serve stills directly when the video player cannot start."""
+        self._note_mjpeg_viewer(1)
         try:
             return await async_get_still_stream(
                 request, self._video_frame, self.content_type, self.frame_interval
             )
         finally:
-            self._note_viewer(-1)
+            self._note_mjpeg_viewer(-1)
 
-    async def _video_frame(self) -> bytes | None:
-        """Return the next JPEG, or the previous one if this capture failed.
-
-        One empty capture would otherwise end the MJPEG response, and the
-        card would stay blank until the page was opened again.
-        """
+    async def _capture_for_stream(self) -> bytes | None:
+        """Capture one JPEG for the video feed."""
         image = await self._runtime.async_capture()
         self._publish_capture()
+        return image
+
+    async def _video_frame(self) -> bytes | None:
+        """Return the next JPEG, or the previous one if this capture failed."""
+        image = await self._capture_for_stream()
         if image is not None:
             self._last_video_frame = image
         return self._last_video_frame
 
-    def _note_viewer(self, delta: int) -> None:
-        """Mark the camera streaming while at least one live view is open."""
-        self._video_viewers = max(0, self._video_viewers + delta)
-        streaming = self._video_viewers > 0
+    def _set_feed_viewers(self, count: int) -> None:
+        """Record how many video players have the feed open."""
+        self._feed_viewers = count
+        self._update_streaming()
+
+    def _note_mjpeg_viewer(self, delta: int) -> None:
+        """Record a direct MJPEG viewer, used when HLS did not start."""
+        self._mjpeg_viewers = max(0, self._mjpeg_viewers + delta)
+        self._update_streaming()
+
+    def _update_streaming(self) -> None:
+        """Mark the camera streaming while any viewer is connected."""
+        if self.hass is None:
+            return
+        streaming = self._feed_viewers + self._mjpeg_viewers > 0
         if self.is_streaming == streaming:
             return
         self._attr_is_streaming = streaming
